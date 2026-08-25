@@ -4,8 +4,10 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 
@@ -76,6 +78,7 @@ class Config:
         self.max_commits_per_message = env_int("MAX_COMMITS_PER_MESSAGE", 10)
         self.announce_on_first_run = env_str("ANNOUNCE_ON_FIRST_RUN", "false").lower() == "true"
         self.state_file = Path(env_str("STATE_FILE", "/data/state.json"))
+        self.timezone = load_timezone(env_str("TIMEZONE", "UTC"))
 
     def validate(self) -> None:
         missing = []
@@ -188,17 +191,41 @@ class GitHub:
         return await self.get(f"/repos/{repo}/commits", sha=branch, per_page=per_page)
 
 
+def load_timezone(name: str) -> timezone | ZoneInfo:
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        LOG.warning("Unknown TIMEZONE %r, falling back to UTC", name)
+        return timezone.utc
+
+
+DATE_FORMAT = "%d.%m.%Y %H:%M"
+
+
+def format_time(raw: str, tz: Any) -> str:
+    if not raw:
+        return ""
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(tz)
+    return f"{local.strftime(DATE_FORMAT)} {local.tzname()}"
+
+
 def escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def format_commit(repo: str, branch: str, commit: Dict[str, Any]) -> str:
+def format_commit(repo: str, branch: str, commit: Dict[str, Any], tz: Any = timezone.utc) -> str:
     sha = commit["sha"]
     data = commit.get("commit", {})
     message = (data.get("message") or "").strip().splitlines()
     title = message[0] if message else "(no message)"
     author = (commit.get("author") or {}).get("login") or (data.get("author") or {}).get("name") or "unknown"
-    when = (data.get("author") or {}).get("date", "")
+    when = format_time((data.get("author") or {}).get("date", ""), tz)
     url = commit.get("html_url", f"https://github.com/{repo}/commit/{sha}")
     return (
         f"🆕 <b>Новый коммит</b> в <code>{escape(repo)}</code> "
@@ -260,7 +287,7 @@ class Bot:
                 LOG.warning("Skipping %s@%s: %s", repo, branch, exc)
                 continue
             for commit in commits:
-                await self.broadcast(tg, format_commit(repo, branch, commit))
+                await self.broadcast(tg, format_commit(repo, branch, commit, self.config.timezone))
                 sent += 1
         return sent
 
@@ -294,6 +321,7 @@ class Bot:
             f"Ветки: {', '.join(escape(b) for b in self.config.branches) if self.config.branches else 'все'}",
             f"Интервал опроса: {self.config.poll_interval} c",
             "Куда пишу: " + ", ".join(f"<code>{escape(str(t))}</code>" for t in self.config.targets),
+            f"Часовой пояс: {escape(str(self.config.timezone))}",
             f"Проверок выполнено: {self.checks}",
             f"Коммитов отправлено: {self.commits_seen}",
         ]
