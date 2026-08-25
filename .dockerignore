@@ -1,0 +1,8 @@
+.env
+.git
+.gitignore
+__pycache__
+.ruff_cache
+*.py[cod]
+state.json
+*.tmp
